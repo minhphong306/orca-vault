@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "orca-vault",
   "name": "Vault",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Encrypted secret vault for coding agents: inject secrets into agent launches, hand them off through private expiring files, and stop agents from printing them into transcripts.",
   "license": "MIT",
   "engines": {
@@ -41,6 +41,14 @@
       {
         "id": "vault.removeClaude",
         "title": "Vault: Remove Claude Code hooks"
+      },
+      {
+        "id": "vault.installDevin",
+        "title": "Vault: Install Devin hooks (chat agents)"
+      },
+      {
+        "id": "vault.removeDevin",
+        "title": "Vault: Remove Devin hooks"
       }
     ],
     "hooks": [
@@ -99,7 +107,7 @@
       {
         "key": "chatBridge",
         "title": "Chat agent bridge",
-        "description": "Serve injection and the leak guard to Orca chat agents through a private local socket, used by the Claude Code hooks (Vault: Install Claude Code hooks).",
+        "description": "Serve injection and the leak guard to Orca chat agents through a private local socket, used by the Claude Code and Devin hooks (Vault: Install … hooks).",
         "type": "boolean",
         "default": true
       }

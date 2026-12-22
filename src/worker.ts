@@ -4,19 +4,23 @@
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { HookContinue, OrcaWorkerApi } from 'orca/worker'
-import type { IntegrationStatus, Protection, SaveInput, SecretView, VaultList } from './protocol.ts'
+import type { AgentIntegration, IntegrationStatus, Protection, SaveInput, SecretView, VaultList } from './protocol.ts'
 import { AuditLog } from './lib/audit.ts'
 import { BridgeServer, defaultSocketPath } from './lib/bridge.ts'
 import {
-  claudeSettingsPath,
+  AGENT_LABELS,
+  AGENTS,
+  type AgentId,
   defaultScriptPath,
   hasVaultHooks,
   installHooks,
+  installPreview,
   installScript,
-  readClaudeSettings,
+  isAgentId,
+  readAgentSettings,
   removeHooks,
-  vaultHookGroups
-} from './lib/claude-hooks.ts'
+  settingsPathFor
+} from './lib/agent-hooks.ts'
 import { privateBaseDir } from './lib/fsutil.ts'
 import { checkToolCall } from './lib/guard.ts'
 import { HandoffManager, handoffMessage } from './lib/handoff.ts'
@@ -39,6 +43,8 @@ import {
 export const HOOK_BUDGET_MS = 1500
 const CACHE_SWEEP_MS = 30_000
 const STATUS_DEBOUNCE_MS = 200
+/** How often a Devin chat injection (no session id) is recorded again per workspace. */
+const INJECT_LOG_MS = 10 * 60_000
 
 export type Settings = {
   injectByDefault: boolean
@@ -114,8 +120,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
   const hookPaths = { scriptPath: defaultScriptPath(), socketPath: defaultSocketPath() }
   const bundledScript = fileURLToPath(new URL('./hook/orca-vault-hook.mjs', import.meta.url))
-  /** Chat sessions already recorded as injected, so the log gets one line per session. */
-  const injectedSessions = new Set<string>()
+  /**
+   * When each chat injection was last recorded, so the activity log gets one line per session
+   * (Claude) or per workspace every INJECT_LOG_MS (Devin, whose prefix carries no session id).
+   */
+  const injectionLogged = new Map<string, number>()
+  const chatLabel = (agent: unknown): string => `${agent === 'devin' ? 'devin' : 'claude'} chat`
 
   const bridge = new BridgeServer(
     hookPaths.socketPath,
@@ -124,19 +134,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await store.ready()
         const workspaceId = request.cwd ? await workspaces.forPath(request.cwd) : null
         const { values, injected } = await resolveWithin(store.injectable(workspaceId), {})
-        const session = request.session || 'unknown'
-        if (injected.length && !injectedSessions.has(session)) {
-          if (injectedSessions.size > 500) injectedSessions.clear()
-          injectedSessions.add(session)
-          audit.record('inject', injected, `claude chat${workspaceId ? ` in ${workspaceId}` : ''}`)
+        const label = chatLabel(request.agent)
+        const key = request.session ? `session:${request.session}` : `${label}:${workspaceId ?? 'none'}`
+        const last = injectionLogged.get(key)
+        const now = Date.now()
+        if (injected.length && (last === undefined || (!request.session && now - last > INJECT_LOG_MS))) {
+          if (injectionLogged.size > 500) injectionLogged.clear()
+          injectionLogged.set(key, now)
+          audit.record('inject', injected, `${label}${workspaceId ? ` in ${workspaceId}` : ''}`)
         }
         return { exports: values }
       },
       guard: async (request) => {
-        if (!settings.leakGuard) return { deny: null }
         await store.ready()
         const workspaceId = request.cwd ? await workspaces.forPath(request.cwd) : null
-        return { deny: guard(request.input, workspaceId, `claude chat ${request.tool ?? ''}`.trim()) }
+        const inject = store.injectable(workspaceId).length > 0
+        if (!settings.leakGuard) return { deny: null, inject }
+        const deny = guard(request.input, workspaceId, `${chatLabel(request.agent)} ${request.tool ?? ''}`.trim())
+        return { deny, inject }
       }
     },
     log
@@ -194,7 +209,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   /** The leak guard's verdict for one tool call in a workspace; records a refusal. */
   function guard(input: unknown, workspaceId: string | null, who: string): string | null {
     const injectedKeys = store.injectable(workspaceId).map((entry) => entry.key)
-    const reason = checkToolCall(input, { injectedKeys, handoffPaths: handoffs.activePaths() })
+    const reason = checkToolCall(input, {
+      injectedKeys,
+      handoffPaths: handoffs.activePaths(),
+      socketPath: hookPaths.socketPath
+    })
     if (reason) audit.record('guard.deny', injectedKeys, who)
     return reason
   }
@@ -447,51 +466,68 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true as const }
   })
 
-  // ---------- Claude Code integration (chat agents) ----------
+  // ---------- chat agent integration (Claude Code, Devin) ----------
 
-  async function integrationStatus(): Promise<IntegrationStatus> {
-    const settingsPath = claudeSettingsPath()
-    let installed = false
-    let error: string | undefined
-    try {
-      installed = hasVaultHooks(await readClaudeSettings(settingsPath))
-    } catch (cause) {
-      error = errorMessage(cause)
-    }
-    const status: IntegrationStatus = {
-      installed,
-      bridgeEnabled: settings.chatBridge,
-      listening: bridge.listening,
+  async function agentStatus(agent: AgentId): Promise<AgentIntegration> {
+    const settingsPath = settingsPathFor(agent)
+    const status: AgentIntegration = {
+      agent,
+      label: AGENT_LABELS[agent],
+      installed: false,
       settingsPath,
-      scriptPath: hookPaths.scriptPath,
-      socketPath: hookPaths.socketPath,
-      preview: JSON.stringify({ hooks: vaultHookGroups(hookPaths) }, null, 2)
+      preview: installPreview(agent, hookPaths)
     }
-    if (error) status.error = error
+    try {
+      status.installed = hasVaultHooks(await readAgentSettings(settingsPath))
+    } catch (cause) {
+      status.error = errorMessage(cause)
+    }
     return status
   }
 
-  async function installClaude(): Promise<string> {
-    const { backup } = await installHooks({ settingsPath: claudeSettingsPath(), scriptSource: bundledScript, paths: hookPaths })
-    await syncBridge()
-    return `Installed Vault hooks into ${claudeSettingsPath()}${backup ? ` (backup: ${backup})` : ''}. New Claude chat sessions in Orca pick them up.`
+  async function integrationStatus(): Promise<IntegrationStatus> {
+    return {
+      bridgeEnabled: settings.chatBridge,
+      listening: bridge.listening,
+      scriptPath: hookPaths.scriptPath,
+      socketPath: hookPaths.socketPath,
+      agents: await Promise.all(AGENTS.map(agentStatus))
+    }
   }
 
-  async function removeClaude(): Promise<string> {
-    const { removed, backup } = await removeHooks({ settingsPath: claudeSettingsPath() })
+  function requireAgent(value: unknown): AgentId {
+    if (!isAgentId(value)) throw invalid(`unknown agent: ${String(value)}; expected one of ${AGENTS.join(', ')}`)
+    return value
+  }
+
+  async function installAgent(agent: AgentId): Promise<string> {
+    const settingsPath = settingsPathFor(agent)
+    const { backup } = await installHooks({ agent, settingsPath, scriptSource: bundledScript, paths: hookPaths })
+    await syncBridge()
+    return (
+      `Installed Vault hooks into ${settingsPath}${backup ? ` (backup: ${backup})` : ''}. ` +
+      `New ${AGENT_LABELS[agent]} chat sessions in Orca pick them up.`
+    )
+  }
+
+  async function removeAgent(agent: AgentId): Promise<string> {
+    const settingsPath = settingsPathFor(agent)
+    const { removed, backup } = await removeHooks({ settingsPath })
     return removed
-      ? `Removed ${removed} Vault hook group(s) from ${claudeSettingsPath()} (backup: ${backup}).`
-      : 'No Vault hooks were installed.'
+      ? `Removed ${removed} Vault entr${removed === 1 ? 'y' : 'ies'} from ${settingsPath} (backup: ${backup}).`
+      : `No Vault hooks were installed for ${AGENT_LABELS[agent]}.`
   }
 
   orca.panels.handle('vault.integration', () => integrationStatus())
-  orca.panels.handle('vault.installClaude', async () => ({ message: await installClaude() }))
-  orca.panels.handle('vault.removeClaude', async () => ({ message: await removeClaude() }))
+  orca.panels.handle('vault.installHooks', async (input) => ({ message: await installAgent(requireAgent(input?.agent)) }))
+  orca.panels.handle('vault.removeHooks', async (input) => ({ message: await removeAgent(requireAgent(input?.agent)) }))
 
   // ---------- commands ----------
 
-  orca.commands.register('vault.installClaude', () => installClaude())
-  orca.commands.register('vault.removeClaude', () => removeClaude())
+  orca.commands.register('vault.installClaude', () => installAgent('claude'))
+  orca.commands.register('vault.removeClaude', () => removeAgent('claude'))
+  orca.commands.register('vault.installDevin', () => installAgent('devin'))
+  orca.commands.register('vault.removeDevin', () => removeAgent('devin'))
 
   orca.commands.register('vault.status', async () => {
     await Promise.all([store.ready(), handoffs.ready()])
@@ -549,7 +585,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await syncBridge()
   // Keep the installed hook script in step with this version of the plugin.
   integrationStatus()
-    .then((status) => (status.installed ? installScript(bundledScript, hookPaths.scriptPath) : undefined))
+    .then((status) =>
+      status.agents.some((agent) => agent.installed) ? installScript(bundledScript, hookPaths.scriptPath) : undefined
+    )
     .catch((error: unknown) => log(`hook script refresh failed: ${errorMessage(error)}`))
 }
 

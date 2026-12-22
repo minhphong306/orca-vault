@@ -53,3 +53,13 @@ test('guard: ignores inputs without commands or paths', () => {
   assert.equal(checkToolCall('printenv', ctx), null)
   assert.equal(checkToolCall({ pattern: 'TOKEN' }, ctx), null)
 })
+
+test('guard: refuses calling the bridge directly, but not Vault’s own Devin prefix', () => {
+  const context = { injectedKeys: [], handoffPaths: [], socketPath: '/run/user/1/orca-vault/agent.sock' }
+  const prefix = 'eval "$(node /d/orca-vault-hook.mjs env --agent devin --socket /run/user/1/orca-vault/agent.sock)"; '
+  assert.match(checkToolCall({ command: 'node ~/.local/share/orca-vault/orca-vault-hook.mjs env --socket x' }, context) ?? '', /directly/)
+  assert.match(checkToolCall({ command: "echo '{\"op\":\"env\"}' | nc -U /run/user/1/orca-vault/agent.sock" }, context) ?? '', /directly/)
+  assert.equal(checkToolCall({ command: `${prefix}git status` }, context), null)
+  assert.match(checkToolCall({ command: `${prefix}node /d/orca-vault-hook.mjs env` }, context) ?? '', /directly/)
+  assert.equal(checkToolCall({ command: 'grep -rn orca-vault-hook src' }, context), null, 'mentioning it is fine')
+})

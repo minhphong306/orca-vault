@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { BridgeServer, type BridgeHandlers } from './bridge.ts'
 // @ts-expect-error plain JS module without typings
-import { exportLines, request, run } from '../hook/orca-vault-hook.mjs'
+import { devinEnvPrefix, exportLines, request, run } from '../hook/orca-vault-hook.mjs'
 
 const SCRIPT = fileURLToPath(new URL('../hook/orca-vault-hook.mjs', import.meta.url))
 
@@ -19,7 +19,7 @@ const handlers: BridgeHandlers = {
   },
   async guard(req) {
     const command = (req.input as { command?: string } | undefined)?.command ?? ''
-    return { deny: command.includes('printenv') ? 'blocked by test' : null }
+    return { deny: command.includes('printenv') ? 'blocked by test' : null, inject: req.cwd !== '/nothing' }
   }
 }
 
@@ -51,7 +51,10 @@ test('bridge: socket is private and answers requests', () =>
   withBridge(async (socketPath) => {
     assert.equal((await stat(socketPath)).mode & 0o777, 0o600)
     assert.deepEqual(await request(socketPath, { op: 'ping' }), { ok: true })
-    assert.deepEqual(await request(socketPath, { op: 'guard', input: { command: 'printenv' } }), { deny: 'blocked by test' })
+    assert.deepEqual(await request(socketPath, { op: 'guard', input: { command: 'printenv' } }), {
+      deny: 'blocked by test',
+      inject: true
+    })
     assert.equal(await request(socketPath, { op: 'nope' }), null, 'errors read as null')
   }))
 
@@ -142,3 +145,42 @@ test('hook: run() is a no-op without a socket option', async () => {
   await run(['env'], { CLAUDE_CODE_ENTRYPOINT: 'orca' }, { stdout: { write: (text: string) => (written += text) } })
   assert.equal(written, '')
 })
+
+const DEVIN_ENV: NodeJS.ProcessEnv = { ...process.env, ORCA_APP_VERSION: '1.4.316' }
+delete DEVIN_ENV.CLAUDE_CODE_ENTRYPOINT
+
+function devinCall(socketPath: string, toolName: string, toolInput: unknown, env = DEVIN_ENV) {
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, session_id: 'chip' })
+  return exec(process.execPath, [SCRIPT, 'devin-pre-tool-use', '--socket', socketPath], { env, input })
+}
+
+test('hook: Devin exec calls are prefixed so bash -c gets the secret', () =>
+  withBridge(async (socketPath, dir) => {
+    const { stdout, code } = await devinCall(socketPath, 'exec', { command: 'echo "len=${#TOKEN}"' })
+    assert.equal(code, 0)
+    const command = JSON.parse(stdout).hookSpecificOutput.updatedInput.command as string
+    assert.ok(command.startsWith('eval "$(node '), command)
+    assert.ok(command.endsWith('; echo "len=${#TOKEN}"'))
+    assert.ok(!command.includes("s3cr'et"), 'the rewritten command carries no value')
+    // Devin runs each call as a fresh `bash -c`; `node` must resolve to this Node.
+    const path = `${join(process.execPath, '..')}:${process.env.PATH ?? ''}`
+    const ran = await exec('bash', ['-c', command], { env: { ...DEVIN_ENV, PATH: path }, cwd: dir })
+    assert.equal(ran.stdout, 'len=7\n')
+  }))
+
+test('hook: Devin leaks are blocked; reads and empty workspaces are left alone', () =>
+  withBridge(async (socketPath) => {
+    const blocked = await devinCall(socketPath, 'exec', { command: 'printenv' })
+    assert.deepEqual(JSON.parse(blocked.stdout), { decision: 'block', reason: 'blocked by test' })
+    assert.equal((await devinCall(socketPath, 'read', { file_path: '/tmp/x' })).stdout, '')
+    assert.equal((await devinCall(socketPath, 'exec', { command: 'ls', workdir: '/nothing' })).stdout, '', 'nothing to inject')
+    const outside: NodeJS.ProcessEnv = { ...DEVIN_ENV }
+    delete outside.ORCA_APP_VERSION
+    assert.equal((await devinCall(socketPath, 'exec', { command: 'printenv' }, outside)).stdout, '', 'outside Orca')
+  }))
+
+test('hook: an already prefixed Devin command is not prefixed twice', () =>
+  withBridge(async (socketPath) => {
+    const command = `${devinEnvPrefix(SCRIPT, socketPath)}; ls`
+    assert.equal((await devinCall(socketPath, 'exec', { command })).stdout, '')
+  }))

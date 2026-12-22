@@ -109,35 +109,43 @@ test('panel: warns when the OS keyring is unavailable', async () => {
   await view.unmount()
 })
 
-test('panel: Agents tab previews and installs the Claude Code hooks', async () => {
-  let installed = false
-  const status = () => ({
-    installed,
-    bridgeEnabled: true,
-    listening: true,
-    settingsPath: '/home/me/.claude/settings.json',
-    scriptPath: '/home/me/.local/share/orca-vault/orca-vault-hook.mjs',
-    socketPath: '/run/user/1000/orca-vault/agent.sock',
-    preview: '{"hooks":{"SessionStart":[]}}'
+test('panel: Agents tab previews and installs each agent’s hooks', async () => {
+  const installed = { claude: false, devin: false }
+  const agent = (id: 'claude' | 'devin', settingsPath: string) => ({
+    agent: id,
+    label: id === 'claude' ? 'Claude Code' : 'Devin',
+    installed: installed[id],
+    settingsPath,
+    preview: '{"hooks":{"PreToolUse":[]}}'
   })
   const host = mockHost({
     requests: {
       'vault.list': () => ({ secrets: [], handoffs: [], protection: 'os-keyring', defaults: { inject: false } }),
-      'vault.integration': () => status(),
-      'vault.installClaude': () => {
-        installed = true
-        return { message: 'Installed Vault hooks into /home/me/.claude/settings.json.' }
+      'vault.integration': () => ({
+        bridgeEnabled: true,
+        listening: true,
+        scriptPath: '/home/me/.local/share/orca-vault/orca-vault-hook.mjs',
+        socketPath: '/run/user/1000/orca-vault/agent.sock',
+        agents: [agent('claude', '/home/me/.claude/settings.json'), agent('devin', '/home/me/.config/devin/config.json')]
+      }),
+      'vault.installHooks': (input) => {
+        installed[input.agent] = true
+        return { message: `Installed Vault hooks for ${input.agent}.` }
       }
     }
   })
   const view = await mount(panel, { host })
   await view.select({ label: 'Vault sections' }, 'agents')
   await view.settled()
-  assert.ok(view.find({ label: 'Entries Install adds to settings.json' }), 'preview shown before install')
-  await view.press({ text: 'Install hooks' })
-  assert.ok(view.find({ text: /Installed Vault hooks/ }))
-  assert.ok(view.find({ text: 'Remove hooks' }))
-  assert.equal(view.find({ label: 'Entries Install adds to settings.json' }), null)
+  assert.ok(view.find({ label: 'Entries Install adds to settings.json' }), 'Claude preview shown before install')
+  assert.ok(view.find({ label: 'Entries Install adds to config.json' }), 'Devin preview shown before install')
+  assert.ok(view.summary().some((line) => line.includes('No chat agent covered yet')))
+  await view.press({ testId: 'install-devin' })
+  assert.ok(view.find({ text: /Installed Vault hooks for devin/ }))
+  assert.equal(installed.claude, false, 'only the pressed agent is installed')
+  assert.equal(view.find({ label: 'Entries Install adds to config.json' }), null)
+  assert.ok(view.summary().some((line) => line.includes('Covered: Devin')))
+  assert.ok(view.find({ testId: 'remove-devin' }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

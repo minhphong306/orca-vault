@@ -1,6 +1,6 @@
 {
   "name": "orca-vault",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Encrypted secret vault plugin for Orca coding agents",
   "license": "MIT",

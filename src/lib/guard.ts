@@ -11,6 +11,8 @@ export type GuardContext = {
   injectedKeys: readonly string[]
   /** Paths of live hand-off files. */
   handoffPaths: readonly string[]
+  /** The bridge socket; a command that talks to it directly could ask for every secret. */
+  socketPath?: string
 }
 
 const COMMAND_FIELDS = ['command', 'cmd', 'script']
@@ -35,6 +37,10 @@ function stringFields(input: unknown, fields: readonly string[]): string[] {
 const ENV_DUMP =
   /(?:^|[;&|(`\n])\s*(?:sudo\s+)?(?:printenv|env|set|export\s+-p|declare\s+-[a-zA-Z]*[px][a-zA-Z]*)\s*(?:$|[;&|)>`\n])/
 const PROC_ENVIRON = /\/proc\/[^\s/]+\/environ\b/
+/** Running the hook script's `env` command, which prints the secrets as `export` lines. */
+const HOOK_ENV = /orca-vault-hook(?:\.mjs)?['"]?\s+env\b/
+/** The prefix the Devin hook adds. `eval` consumes its output, so it prints nothing. */
+const DEVIN_PREFIX = /^eval "\$\(node [^"]*?orca-vault-hook\.mjs'? env --agent devin --socket [^"]*\)"; /
 
 function printsVariable(command: string, key: string): boolean {
   const k = escapeRegExp(key)
@@ -67,7 +73,11 @@ export function checkToolCall(input: unknown, context: GuardContext): string | n
     }
   }
 
-  for (const command of stringFields(input, COMMAND_FIELDS)) {
+  for (const field of stringFields(input, COMMAND_FIELDS)) {
+    const command = field.replace(DEVIN_PREFIX, '')
+    if (HOOK_ENV.test(command) || (context.socketPath && command.includes(context.socketPath))) {
+      return 'Vault leak guard: calling the Vault hook or its socket directly would print secrets. Secrets are already in the environment of every command; use them by name.'
+    }
     for (const path of context.handoffPaths) {
       if (!readsHandoffSafely(command, path)) {
         return `Vault leak guard: this command would print a hand-off file into the transcript. ${HOW_TO}`

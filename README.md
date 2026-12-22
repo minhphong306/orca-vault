@@ -7,7 +7,7 @@
 ![Orca](https://img.shields.io/badge/Orca-%E2%89%A51.4.248-6f42c1)
 ![Plugin API](https://img.shields.io/badge/plugin%20API-1-blue)
 ![Execution](https://img.shields.io/badge/execution-trusted--worker-orange)
-![Tests](https://img.shields.io/badge/tests-58%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-69%20passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ---
@@ -70,16 +70,16 @@ Orca Vault keeps credentials out of the conversation at every step:
   `cat` on a hand-off file, `printenv`, bare `env`, `echo $TOKEN`, `/proc/*/environ`, or reading a
   hand-off file with a file tool. The agent sees the reason and a safe way to do the same thing.
 - 💬 **Chat agents too.** Orca does not hook chat agents, so Vault ships an *agent bridge* for
-  Claude Code: two Claude Code hooks fetch the session's secrets and leak-guard verdicts from the
-  worker over a private unix socket. Install them with one click in the **Agents** tab. They act
-  only inside Orca chat sessions and never write a value to disk.
+  **Claude Code** and **Devin**: the agents' own hooks fetch secrets and leak-guard verdicts from
+  the worker over a private unix socket. Install them with one click per agent in the **Agents**
+  tab. They act only inside Orca and never write a value to disk.
 - 📜 **Activity log.** Every create, update, delete, reveal, hand-off, injection and blocked leak
   is recorded with the key names only, never values. The log keeps the newest 200 entries.
 - ⚡ **Fast launches.** The index lives in memory, secrets resolve in parallel under a 1.5 s
   budget, concurrent launches share one keyring read, and a short cache is optional (see
   [Performance](#performance)).
-- 🧪 **Tested.** 58 tests run against Orca's own mock host: unit tests per module, worker
-  integration tests that fire the real hooks, the hook script run as Claude Code runs it (a
+- 🧪 **Tested.** 69 tests run against Orca's own mock host: unit tests per module, worker
+  integration tests that fire the real hooks, the hook script run as the agents run it (a
   separate `node` process, the env line through `bash`), and panel tests that drive the UI.
 
 ## How it works
@@ -103,6 +103,7 @@ flowchart LR
   Files[/0600 hand-off files/]
   Agent[[Terminal agent]]
   Chat[[Claude Code chat]]
+  Devin[[Devin chat]]
 
   UI -- plugin.request --> RPC
   RPC --> Store & Resolver & Handoff & Audit
@@ -114,6 +115,7 @@ flowchart LR
   Orca -- agent.tool.before --> Guard
   Guard -- deny + reason --> Agent
   Chat -- SessionStart / PreToolUse hooks --> Bridge
+  Devin -- PreToolUse hook + eval prefix --> Bridge
   Bridge --> Resolver & Guard
 ```
 
@@ -123,8 +125,9 @@ the extra environment variables. A secret that cannot resolve within 1.5 s is sk
 and the launch goes ahead without it.
 
 **Chat agents (agent bridge).** Orca starts chat agents without calling plugin hooks, but an Orca
-Claude chat still runs the real `claude` CLI, so Claude Code's own hooks run. With the hooks
-installed:
+chat still runs the real agent CLI (`claude`, `devin acp`), so the agent's own hooks run.
+
+*Claude Code.* With the hooks installed:
 
 1. `SessionStart` appends **one command line, never a value**, to `$CLAUDE_ENV_FILE`:
    `eval "$(node …/orca-vault-hook.mjs env --socket … --session …)"`.
@@ -134,9 +137,22 @@ installed:
 3. `PreToolUse` (Bash and Read) sends each tool call to the same leak guard and returns Claude
    Code's `deny` decision when it would print a secret.
 
-The hook script checks `CLAUDE_CODE_ENTRYPOINT=orca` and does nothing anywhere else, so Claude Code
-outside Orca, and Orca's terminal agents (already hooked by Orca), are unaffected. When Orca is not
-running, the script prints nothing and exits 0: the command runs without the secret.
+*Devin.* Devin has no equivalent of `$CLAUDE_ENV_FILE`, and runs every `exec` call in a fresh
+`bash -c`. So its one `PreToolUse` hook (on `exec` and `read`) does both jobs:
+
+1. It sends the call to the leak guard. A leak is refused with `{"decision": "block", …}`.
+2. Otherwise, when the workspace has secrets to inject, it rewrites the command to
+   `eval "$(node …/orca-vault-hook.mjs env --agent devin --socket …)"; <the agent's command>`.
+   The `eval` prints nothing and the value exists only in that shell.
+
+Devin checks permissions on the *rewritten* command, and checks each part of a compound command
+separately. Install therefore also adds two permission rules that match **exactly** the Vault
+prefix and the `node` call inside it. The agent's own command still goes through your rules
+unchanged: an `ls` you allowed runs without a prompt, an `rm` you did not allow still asks.
+
+The hook script does nothing outside Orca: Claude only when `CLAUDE_CODE_ENTRYPOINT=orca`, Devin only
+when Orca started it (`ORCA_APP_VERSION` is set). Claude Code or Devin elsewhere is unaffected. When
+the vault is not running, the script prints nothing and exits 0: the command runs without the secret.
 
 **Handing off.** The worker writes the value to
 `$XDG_RUNTIME_DIR/orca-vault-handoffs/<KEY>-<random>.secret` and gives you a message such as:
@@ -157,15 +173,15 @@ refuses calls that would print them.
 | | |
 |---|---|
 | Orca | **1.4.248** or newer (developed against 1.4.316) |
-| Agent surface | **Terminal (CLI)** agents through Orca's plugin hooks. **Claude Code chat** agents through the agent bridge (install it in the **Agents** tab). Other chat agents (Devin, Codex…) get hand-offs only, until their own hook systems are supported. |
-| Node.js on `PATH` | For the agent bridge only: Claude Code runs the hook script with `node`. |
+| Agent surface | **Terminal (CLI)** agents through Orca's plugin hooks. **Claude Code** and **Devin** chat agents through the agent bridge (install it per agent in the **Agents** tab). Other chat agents (Codex…) get hand-offs only, until their own hook systems are supported. |
+| Node.js on `PATH` | For the agent bridge only: the agents run the hook script with `node`. |
 | OS keyring | Needed for stored values: macOS Keychain, Windows Credential Manager, or a Secret Service such as GNOME Keyring or KWallet on Linux. Env references work without one. |
-| Leak guard | Claude Code (terminal or chat). Other terminal agents only *report* tool calls to Orca, so the guard cannot stop them. |
+| Leak guard | Claude Code (terminal or chat) and Devin chat. Other terminal agents only *report* tool calls to Orca, so the guard cannot stop them. |
 
 ## Installation
 
 Orca Vault is a **full-access (`trusted-worker`) plugin**: its worker runs as your user. Read the
-source first. It is about 2,600 lines without tests, makes **no network calls** (the agent bridge is a
+source first. It is about 2,900 lines without tests, makes **no network calls** (the agent bridge is a
 local unix socket) and has **no runtime dependencies**.
 
 **From a local folder** (development or personal use):
@@ -203,8 +219,8 @@ Open the **Vault** panel in the right sidebar (database icon) and click **New se
 
 - **Everyday tokens:** turn on *Inject*. Agents launched from then on have the variable. Agents that
   are already running keep the environment they started with.
-- **Claude Code chats:** open the **Agents** tab once and click **Install hooks** (see
-  [Chat agents](#4-chat-agents-claude-code)).
+- **Claude Code and Devin chats:** open the **Agents** tab once and click **Install hooks** for
+  the agent (see [Chat agents](#4-chat-agents-claude-code-devin)).
 - **One-off secrets:** click **Hand off**, then paste the generated message to the agent. Revoke it
   from the result card or the **Hand-offs** tab when you are done, or let it expire.
 
@@ -222,19 +238,28 @@ Delete asks for confirmation, and deleting a secret also removes its hand-off fi
 
 The **Activity** tab shows what happened to which secret, and when.
 
-### 4. Chat agents (Claude Code)
+### 4. Chat agents (Claude Code, Devin)
 
-Open the **Agents** tab. It shows the entries that will be added to `~/.claude/settings.json`;
-click **Install hooks** (or run **Vault: Install Claude Code hooks**). Vault then:
+Open the **Agents** tab. It has one card per agent, showing the entries Install will add; click
+**Install hooks** on the card (or run **Vault: Install Claude Code hooks** / **Vault: Install Devin
+hooks**). Vault then:
 
-- backs up the settings file to `settings.json.orca-vault-backup-<timestamp>`,
+- backs up the agent's settings file to `<file>.orca-vault-backup-<timestamp>`,
 - copies the hook script to `~/.local/share/orca-vault/orca-vault-hook.mjs` (`0700`), a stable path
   that survives plugin updates and is refreshed whenever the worker starts,
-- adds a `SessionStart` and a `PreToolUse` (`Bash|Read`) entry next to your own hooks.
+- adds its entries next to your own:
 
-**New** Claude chat sessions are covered; sessions started earlier are not. **Remove hooks**
-removes exactly those entries, again with a backup. A settings file that is not valid JSON is
-never rewritten.
+| Agent | Settings file | Entries |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `SessionStart` hook, `PreToolUse` hook on `Bash\|Read` |
+| Devin | `~/.config/devin/config.json` | `PreToolUse` hook on `^(exec\|read)$`, and two `permissions.allow` rules matching exactly the Vault prefix |
+
+**New** chat sessions are covered; sessions started earlier are not. **Remove hooks** removes
+exactly those entries, again with a backup. A settings file that is not valid JSON is never
+rewritten. The agents are independent: install one, both, or neither.
+
+> Devin also reads hooks from `~/.claude/settings.json`. That is harmless: the Claude hooks do
+> nothing unless `CLAUDE_CODE_ENTRYPOINT=orca`, which a Devin chat does not set.
 
 ## Configuration
 
@@ -247,7 +272,7 @@ Under **Settings → Plugins → Vault**:
 | `handoffTtlMinutes` | `60` | Lifetime of a hand-off file (1 to 1440) |
 | `cacheTtlSeconds` | `120` | How long a decrypted value stays in worker memory (0 to 3600; `0` turns the cache off) |
 | `prewarm` | `false` | Decrypt injected secrets ahead of time so the first launch is instant |
-| `chatBridge` | `true` | Serve the agent bridge socket for Claude Code chat hooks |
+| `chatBridge` | `true` | Serve the agent bridge socket for the Claude Code and Devin chat hooks |
 
 Changes apply immediately; the worker does not need a restart.
 
@@ -262,6 +287,8 @@ From the command palette:
 | **Vault: Clear cached values from memory** | Drops every decrypted value from the worker's cache ("lock") |
 | **Vault: Install Claude Code hooks (chat agents)** | Adds the agent-bridge hooks to `~/.claude/settings.json` (backed up first) |
 | **Vault: Remove Claude Code hooks** | Removes them again (backed up first) |
+| **Vault: Install Devin hooks (chat agents)** | Adds the agent-bridge hook and its two permission rules to `~/.config/devin/config.json` (backed up first) |
+| **Vault: Remove Devin hooks** | Removes them again (backed up first) |
 
 ## Security model
 
@@ -278,6 +305,7 @@ From the command palette:
 | Agent bridge socket | `$XDG_RUNTIME_DIR/orca-vault/agent.sock` | Socket `0600` in a `0700` directory; one JSON request per connection, 256 KiB cap, 3 s timeout; refuses to take over a socket another worker still serves |
 | Chat session env file | `~/.claude/session-env/<session>/…` (Claude Code's) | Holds only the `eval "$(…)"` command line; values exist only in each Bash command's shell. This matters: Claude Code creates these files `0664` and never deletes them |
 | Hook script | `~/.local/share/orca-vault/orca-vault-hook.mjs` | `0700`; contains no secrets |
+| Devin permission rules | `~/.config/devin/config.json` | Match only the exact Vault prefix (`eval "$(node <script> env --agent devin --socket <sock>)"`), never a bare `eval` or `node`; the agent's own command is still checked against your rules |
 
 ### Guarantees
 
@@ -300,11 +328,15 @@ From the command palette:
   of *your* chat. The leak guard catches common accidents. None of this stops a deliberately
   malicious agent or prompt injection from exfiltrating a token. Scope tokens narrowly and rotate
   them.
-- The leak guard is pattern-based and best effort, and it only *blocks* for Claude Code.
+- The leak guard is pattern-based and best effort, and it only *blocks* for Claude Code and Devin
+  chats. It also refuses commands that run the hook's `env` command or talk to the bridge socket
+  directly.
 - Injected values are visible to the agent process and its children, as any environment variable is.
 - The agent bridge trusts your user account: any process running as you can ask the socket for
   the secrets that apply to a directory, the same trust boundary as your keyring session and
-  hand-off files. Turn off `chatBridge` if you do not use Claude chats.
+  hand-off files. Turn off `chatBridge` if you do not use chat agents.
+- Devin shows the rewritten command, `eval "$(…)"; <command>`, in its transcript. It contains the
+  script and socket paths, never a value.
 - Revealing a value puts it on your screen. It disappears after 30 s or when the panel closes.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.
@@ -325,10 +357,12 @@ The launch hook is on the critical path of every agent start, so it does as litt
 | One timer for the soonest hand-off expiry | No polling and no directory scans while idle |
 | Debounced status-bar updates | Bursts of changes cost one host call |
 | Workspace lookup cached (30 s), early refresh at most every 5 s on a miss | The bridge maps a directory to a workspace without a host call per Bash command |
-| One activity line per chat session | Chat injections run before every Bash command but log once |
+| One activity line per chat session (Claude) or per workspace every 10 min (Devin) | Chat injections run before every shell command but log once |
+| Devin: no prefix when the workspace has nothing to inject | The command runs exactly as the agent wrote it |
 
 Measured on the reference machine: the agent bridge adds about **35 ms per Bash command** in a
-Claude chat (Node start-up plus one socket round trip with a warm cache).
+Claude chat (Node start-up plus one socket round trip with a warm cache). A Devin `exec` call pays
+that twice, once for the hook and once for the prefix, so about 70 ms.
 
 Trade-off: a longer `cacheTtlSeconds` or `prewarm` makes launches faster but keeps plaintext in
 worker memory longer. The defaults (120 s, no prewarm) favour security while still making repeated
@@ -345,7 +379,7 @@ orca-vault/
 │   ├── panel.tsx             # Components panel UI (Secrets · Hand-offs · Agents · Activity)
 │   ├── panel.check.ts        # Scenarios rendered by `orca plugin check`
 │   ├── hook/
-│   │   └── orca-vault-hook.mjs # Claude Code hook script (plain JS, no dependencies)
+│   │   └── orca-vault-hook.mjs # Claude Code and Devin hook script (plain JS, no dependencies)
 │   └── lib/
 │       ├── store.ts          # In-memory index, write-through storage, scope resolution
 │       ├── resolver.ts       # Providers (stored, env), TTL cache, in-flight de-dupe
@@ -353,7 +387,7 @@ orca-vault/
 │       ├── guard.ts          # Leak-guard rules (pure function)
 │       ├── audit.ts          # Ring-buffer activity log with batched writes
 │       ├── bridge.ts         # Agent bridge: unix-socket server for the hook script
-│       ├── claude-hooks.ts   # Install/remove hooks in ~/.claude/settings.json
+│       ├── agent-hooks.ts    # Install/remove hooks per agent (Claude Code, Devin)
 │       ├── workspaces.ts     # Maps any workspace id form, or a path, to one canonical id
 │       ├── fsutil.ts         # Private per-user directories
 │       ├── mutex.ts          # Promise-chain mutex for read-modify-write
@@ -419,6 +453,10 @@ orca plugin logs local.orca-vault
 echo '{"session_id":"t","cwd":"/tmp"}' | CLAUDE_CODE_ENTRYPOINT=orca CLAUDE_ENV_FILE=/tmp/env.sh \
   node src/hook/orca-vault-hook.mjs session-start --socket "$XDG_RUNTIME_DIR/orca-vault/agent.sock"
 CLAUDE_CODE_ENTRYPOINT=orca bash -c 'source /tmp/env.sh; echo ${#GITHUB_TOKEN}'
+
+# the Devin hook: prints the rewritten command (or a block decision)
+echo '{"tool_name":"exec","tool_input":{"command":"echo ${#GITHUB_TOKEN}"}}' | ORCA_APP_VERSION=dev \
+  node src/hook/orca-vault-hook.mjs devin-pre-tool-use --socket "$XDG_RUNTIME_DIR/orca-vault/agent.sock"
 ```
 
 **Conventions:** one responsibility per `lib/` module. Pure logic (guard, validation) has no I/O.
@@ -429,11 +467,13 @@ Every new request is declared in `protocol.ts` first. Every bug fix comes with a
 | Symptom | Cause and fix |
 |---|---|
 | Panel says **OS keyring unavailable** | On Linux, Orca found no Secret Service (or uses `basic_text`). Install and unlock GNOME Keyring or KWallet, then restart Orca. Env references keep working in the meantime. |
-| Agent doesn't have the variable | Check the agent's surface with `orca agent list`. A `claude chat` needs the hooks from the **Agents** tab, and must be started *after* installing them; other chat agents are not covered. For terminal agents: only agents launched *after* turning on *Inject* get it. Check the secret applies in that workspace (look for an `overridden here` badge) and that the launch didn't already set the variable. `orca plugin logs local.orca-vault` shows one `launch agent=… workspace=…: …` line per hooked launch (no line means Orca did not call the hook) and `inject … skipped: <reason>` on failures. |
+| Agent doesn't have the variable | Check the agent's surface with `orca agent list`. A `claude chat` or `devin chat` needs that agent's hooks from the **Agents** tab, and must be started *after* installing them; other chat agents are not covered. For terminal agents: only agents launched *after* turning on *Inject* get it. Check the secret applies in that workspace (look for an `overridden here` badge) and that the launch didn't already set the variable. `orca plugin logs local.orca-vault` shows one `launch agent=… workspace=…: …` line per hooked launch (no line means Orca did not call the hook) and `inject … skipped: <reason>` on failures. |
 | `env` badge is amber | The variable isn't in **Orca's** environment. Variables exported in `~/.zshrc` are missing when Orca starts from a desktop launcher. Start Orca from a shell, or store the value instead. |
 | Agent says "Vault leak guard: …" | Working as intended. The message tells the agent how to use the secret without printing it. If it is a false positive, report it, or turn off `leakGuard` temporarily. |
 | Agents tab says **Hooks installed, bridge off** | Turn on the `chatBridge` setting. If it is on, `orca plugin logs local.orca-vault` shows `agent bridge unavailable: <reason>`. |
 | Claude chat shows a hook error mentioning `node` | Node.js is not on the `PATH` Claude Code runs hooks with. Install Node or add it to your login shell's `PATH`. |
+| Devin asks to approve every command, starting with `eval "$(node …` | The two Vault permission rules are missing or out of date (the hook script or socket path changed). Click **Remove hooks** then **Install hooks** on the Devin card. |
+| Devin chat does not have the variable | Check the Devin card says *covered*, the chat was started after installing, and the workspace has an injected secret (the hook adds no prefix otherwise). |
 | Hand-off file is gone | It expired, was revoked, or its secret was deleted. Hand it off again. |
 
 ## FAQ
@@ -446,9 +486,13 @@ Vault *provider* is on the roadmap.
 **Does it work over SSH workspaces?** Injection happens where Orca launches the agent. The leak
 guard does not cover agents on SSH or WSL hosts yet (an Orca limitation).
 
-**Does the agent bridge touch my other Claude Code settings?** No. It only adds and removes the
-two entries whose command contains `orca-vault-hook`, keeps everything else as it was, and backs the
-file up each time.
+**Does the agent bridge touch my other Claude Code or Devin settings?** No. It only adds and removes
+the entries that contain `orca-vault-hook` (hooks, and for Devin the two permission rules), keeps
+everything else as it was, and backs the file up each time.
+
+**Why does Devin need permission rules and Claude Code does not?** Claude Code loads the secrets
+from an env file it sources itself. Devin has no such file, so Vault prefixes the command instead,
+and Devin asks permission for the command as rewritten. The rules allow only that exact prefix.
 
 **Why can't I copy a value?** Orca's components panels have no clipboard API. Use **Reveal**, or
 better, **Hand off**, so the value never passes through your clipboard history.
@@ -457,7 +501,8 @@ better, **Hand off**, so the value never passes through your clipboard history.
 
 - [ ] HashiCorp Vault (KV v2) and 1Password (`op read`) providers
 - [ ] Leak *detection* in tool output (`agent.tool.after`), with a "rotate this token" prompt
-- [ ] Agent bridge for Devin (`.devin/hooks.v1.json`) and other chat agents with hook systems
+- [x] Agent bridge for Devin
+- [ ] Agent bridge for other chat agents with hook systems (Codex…)
 - [ ] Per-agent injection rules (e.g. only for `claude`)
 - [ ] Expiry reminders for secrets with a known rotation date
 - [ ] Import from a `.env` file (and offer to delete it)

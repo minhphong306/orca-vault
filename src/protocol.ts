@@ -77,17 +77,28 @@ export type VaultList = {
   defaults: { inject: boolean }
 }
 
-/** The Claude Code hooks that bring injection and the leak guard to Orca chat agents. */
-export type IntegrationStatus = {
+/** A chat agent Vault can install hooks for. */
+export type AgentId = 'claude' | 'devin'
+
+/** One agent's hooks: where they go and whether they are there. */
+export type AgentIntegration = {
+  agent: AgentId
+  label: string
   installed: boolean
+  settingsPath: string
+  /** The entries Install adds, as JSON. */
+  preview: string
+  /** The settings file could not be read (e.g. it is not valid JSON); Install is refused. */
+  error?: string
+}
+
+/** The agent bridge and the hooks that bring injection and the leak guard to Orca chat agents. */
+export type IntegrationStatus = {
   bridgeEnabled: boolean
   listening: boolean
-  settingsPath: string
   scriptPath: string
   socketPath: string
-  /** The hook entries Install adds, as JSON. */
-  preview: string
-  error?: string
+  agents: AgentIntegration[]
 }
 
 export type VerifyResult = { ok: true; length: number } | { ok: false; error: string }
@@ -109,9 +120,9 @@ declare module 'orca' {
     'vault.audit': { output: { records: AuditRecord[] } }
     'vault.clearAudit': { output: { ok: true } }
     'vault.integration': { output: IntegrationStatus }
-    /** Writes the Vault hooks into Claude Code's user settings (backed up first). */
-    'vault.installClaude': { output: { message: string } }
-    'vault.removeClaude': { output: { message: string } }
+    /** Writes the Vault hooks into the agent's user settings (backed up first). */
+    'vault.installHooks': { input: { agent: AgentId }; output: { message: string } }
+    'vault.removeHooks': { input: { agent: AgentId }; output: { message: string } }
   }
   interface PluginPanelEvents {
     /** Something the panel shows changed; it refetches that part. */

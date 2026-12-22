@@ -32,7 +32,16 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import type { AuditRecord, HandoffView, IntegrationStatus, SaveInput, SecretView, VaultList } from './protocol.ts'
+import type {
+  AgentId,
+  AgentIntegration,
+  AuditRecord,
+  HandoffView,
+  IntegrationStatus,
+  SaveInput,
+  SecretView,
+  VaultList
+} from './protocol.ts'
 
 export const REVEAL_MS = 30_000
 
@@ -239,9 +248,9 @@ async function refreshIntegration(): Promise<void> {
   }
 }
 
-function setClaudeHooks(install: boolean): Promise<void> {
+function setAgentHooks(agent: AgentId, install: boolean): Promise<void> {
   return act(async () => {
-    const { message: text } = await plugin.request(install ? 'vault.installClaude' : 'vault.removeClaude')
+    const { message: text } = await plugin.request(install ? 'vault.installHooks' : 'vault.removeHooks', { agent })
     set(notice, { tone: 'success', text })
     await refreshIntegration()
   })
@@ -520,60 +529,121 @@ const ACTION_LABELS: Record<AuditRecord['action'], string> = {
   'guard.deny': 'leak blocked'
 }
 
+/** What each agent's hooks do, in a sentence. */
+const AGENT_NOTES: Record<AgentId, string> = {
+  claude:
+    'A SessionStart hook makes Claude Code load the secrets before every Bash command; a PreToolUse hook runs the leak guard.',
+  devin:
+    'A PreToolUse hook runs the leak guard and prefixes each shell command with a Vault eval line. Two permission rules let exactly that line run; your own command still goes through your rules.'
+}
+
+function AgentCard({ status, bridgeReady }: { status: AgentIntegration; bridgeReady: boolean }) {
+  const working = read(busy)
+  const covered = status.installed && bridgeReady
+  return (
+    <Stack gap="xs">
+      <Row gap="xs">
+        <Heading level={3}>{status.label}</Heading>
+        <Badge tone={covered ? 'success' : status.installed ? 'warning' : 'neutral'}>
+          {covered ? 'covered' : status.installed ? 'installed, bridge off' : 'not installed'}
+        </Badge>
+      </Row>
+      <Text size="sm" muted>
+        {AGENT_NOTES[status.agent]}
+      </Text>
+      {status.error ? (
+        <Callout tone="danger" title="Cannot read the settings file" icon="warning">
+          {`${status.settingsPath}: ${status.error}`}
+        </Callout>
+      ) : null}
+      <KeyValue
+        label={`${status.label} integration`}
+        items={[{ label: 'Settings file', value: status.settingsPath, code: true }]}
+      />
+      {status.installed ? null : (
+        <CodeView
+          label={`Entries Install adds to ${status.agent === 'devin' ? 'config.json' : 'settings.json'}`}
+          code={status.preview}
+          language="json"
+          maxHeight="md"
+        />
+      )}
+      <Row gap="xs">
+        {status.installed ? (
+          <Button
+            tone="danger"
+            variant="outline"
+            icon="remove"
+            key={`remove-${status.agent}`}
+            disabled={working}
+            onPress={() => setAgentHooks(status.agent, false)}
+          >
+            Remove hooks
+          </Button>
+        ) : (
+          <Button
+            tone="accent"
+            icon="add"
+            key={`install-${status.agent}`}
+            disabled={working || Boolean(status.error)}
+            onPress={() => setAgentHooks(status.agent, true)}
+          >
+            Install hooks
+          </Button>
+        )}
+      </Row>
+    </Stack>
+  )
+}
+
 function AgentsTab() {
   const status = read(integration)
-  const working = read(busy)
   if (!status) return <Text muted>Loading…</Text>
-  const ready = status.installed && status.listening
+  const covered = status.agents.filter((agent) => agent.installed).map((agent) => agent.label)
   return (
-    <Stack gap="sm">
+    <Stack gap="md">
       <Text size="sm">
-        Orca hooks terminal agents itself. Chat agents are not hooked, so for Claude Code chats Vault adds two
-        Claude Code hooks that fetch secrets from this worker over a private local socket. They only act inside
-        Orca chat sessions, and no value is ever written to disk.
+        Orca hooks terminal agents itself. Chat agents are not hooked, so Vault adds hooks to each agent that fetch
+        secrets from this worker over a private local socket. They only act inside Orca, and no value is ever written
+        to disk.
       </Text>
       <Callout
-        tone={ready ? 'success' : status.installed ? 'warning' : 'neutral'}
-        title={ready ? 'Claude Code chats are covered' : status.installed ? 'Hooks installed, bridge off' : 'Not installed'}
-        icon={ready ? 'check' : 'info'}
+        tone={status.listening ? (covered.length ? 'success' : 'neutral') : 'warning'}
+        title={
+          !status.listening
+            ? status.bridgeEnabled
+              ? 'Bridge not running'
+              : 'Bridge off'
+            : covered.length
+              ? `Covered: ${covered.join(', ')}`
+              : 'No chat agent covered yet'
+        }
+        icon={status.listening && covered.length ? 'check' : 'info'}
       >
-        {status.error
-          ? `Cannot read ${status.settingsPath}: ${status.error}`
-          : ready
-            ? 'New Claude chat sessions get injected secrets and the leak guard.'
-            : status.installed
-              ? 'Turn on the Chat agent bridge setting so the hooks can reach the vault.'
-              : 'Install the hooks to give Claude chat sessions injection and the leak guard.'}
+        {!status.listening
+          ? status.bridgeEnabled
+            ? 'The bridge could not start; see the plugin log.'
+            : 'Turn on the Chat agent bridge setting so the hooks can reach the vault.'
+          : 'New chat sessions of a covered agent get injected secrets and the leak guard.'}
       </Callout>
       <KeyValue
-        label="Claude Code integration"
+        label="Agent bridge"
         items={[
-          { label: 'Hooks', value: status.installed ? 'installed' : 'not installed', tone: status.installed ? 'success' : 'neutral' },
           { label: 'Bridge', value: status.listening ? 'listening' : status.bridgeEnabled ? 'not running' : 'off', tone: status.listening ? 'success' : 'warning' },
-          { label: 'Settings file', value: status.settingsPath, code: true },
           { label: 'Hook script', value: status.scriptPath, code: true },
           { label: 'Socket', value: status.socketPath, code: true }
         ]}
       />
-      {status.installed ? null : (
-        <CodeView label="Entries Install adds to settings.json" code={status.preview} language="json" maxHeight="md" />
-      )}
+      {status.agents.map((agent) => (
+        <AgentCard key={agent.agent} status={agent} bridgeReady={status.listening} />
+      ))}
       <Row gap="xs">
-        {status.installed ? (
-          <Button tone="danger" variant="outline" icon="remove" disabled={working} onPress={() => setClaudeHooks(false)}>
-            Remove hooks
-          </Button>
-        ) : (
-          <Button tone="accent" icon="add" disabled={working || Boolean(status.error)} onPress={() => setClaudeHooks(true)}>
-            Install hooks
-          </Button>
-        )}
         <Button variant="ghost" icon="refresh" onPress={refreshIntegration}>
           Refresh
         </Button>
       </Row>
       <Text size="xs" muted>
-        Install backs up settings.json first and only touches Vault's own entries. Sessions started before installing
+        Install backs up the settings file first and only touches Vault's own entries. Sessions started before installing
         are not covered.
       </Text>
     </Stack>

@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- Agent bridge for **Devin** chats. Devin has no env file and runs each `exec` call in a fresh
+  `bash -c`, so one `PreToolUse` hook (on `exec` and `read`) applies the leak guard
+  (`{"decision": "block"}`) and otherwise prefixes the command with
+  `eval "$(node …/orca-vault-hook.mjs env --agent devin --socket …)"`. Active only when Orca
+  started Devin (`ORCA_APP_VERSION` set); no prefix when the workspace has nothing to inject.
+- Install writes the hook and two permission rules matching exactly that prefix to
+  `~/.config/devin/config.json`, so Devin does not ask for approval on every command while the
+  agent's own command still goes through the user's rules. Verified with a real Devin run.
+- **Agents** tab shows one card per agent; commands `vault.installDevin` / `vault.removeDevin`.
+- Leak guard refuses commands that run the hook's `env` command or talk to the bridge socket
+  directly.
+
+### Changed
+
+- `claude-hooks.ts` is now `agent-hooks.ts`, one installer for both agents. Panel requests
+  `vault.installClaude` / `vault.removeClaude` became `vault.installHooks` / `vault.removeHooks`
+  with an `{ agent }` input; `vault.integration` answers one entry per agent.
+- Chat injections are recorded once per Claude session, and once per workspace every 10 minutes
+  for Devin (whose prefix carries no session id).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

@@ -11,7 +11,7 @@ import { request } from './hook/orca-vault-hook.mjs'
 
 let runtimeDir = ''
 // Every path the worker touches goes under one temp dir: never the real ~/.claude or runtime dir.
-const ISOLATED = ['XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME'] as const
+const ISOLATED = ['XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'] as const
 const saved = Object.fromEntries(ISOLATED.map((name) => [name, process.env[name]]))
 
 beforeEach(async () => {
@@ -19,6 +19,7 @@ beforeEach(async () => {
   process.env.XDG_RUNTIME_DIR = runtimeDir
   process.env.CLAUDE_CONFIG_DIR = join(runtimeDir, 'claude')
   process.env.XDG_DATA_HOME = join(runtimeDir, 'share')
+  process.env.XDG_CONFIG_HOME = join(runtimeDir, 'config')
 })
 
 afterEach(async () => {
@@ -272,24 +273,78 @@ test('worker: the bridge serves chat agents by working directory', async () => {
   const denied = await request(status.socketPath, { op: 'guard', cwd: WORK_PATH, tool: 'Bash', input: { command: 'echo $GITHUB_TOKEN' } })
   assert.match(denied.deny, /print GITHUB_TOKEN/)
   const allowed = await request(status.socketPath, { op: 'guard', cwd: WORK_PATH, tool: 'Bash', input: { command: 'ls' } })
-  assert.deepEqual(allowed, { deny: null })
+  assert.deepEqual(allowed, { deny: null, inject: true })
+  const direct = await request(status.socketPath, {
+    op: 'guard',
+    cwd: WORK_PATH,
+    tool: 'exec',
+    input: { command: `nc -U ${status.socketPath}` }
+  })
+  assert.match(direct.deny, /socket directly/)
   await worker.deactivate()
   assert.equal(await request(status.socketPath, { op: 'ping' }, 300), null, 'socket closed on deactivate')
 })
 
+test('worker: Devin chats get injection, logged per workspace, and know when to prefix', async () => {
+  const { worker } = await start()
+  const status = await worker.request('vault.integration')
+  const empty = await request(status.socketPath, { op: 'guard', agent: 'devin', cwd: WORK_PATH, tool: 'exec', input: { command: 'ls' } })
+  assert.deepEqual(empty, { deny: null, inject: false }, 'nothing to inject: no prefix')
+
+  await worker.request('vault.save', save({}))
+  for (let i = 0; i < 3; i++) {
+    const answer = await request(status.socketPath, { op: 'env', agent: 'devin', cwd: WORK_PATH })
+    assert.deepEqual(answer, { exports: { GITHUB_TOKEN: 'ghp_global' } })
+  }
+  const injections = (await worker.request('vault.audit')).records.filter((r) => r.action === 'inject')
+  assert.equal(injections.length, 1, 'one line per workspace, not one per command')
+  assert.match(injections[0].detail ?? '', /^devin chat in identity:wt2:local:work$/)
+
+  const denied = await request(status.socketPath, { op: 'guard', agent: 'devin', cwd: WORK_PATH, tool: 'exec', input: { command: 'printenv' } })
+  assert.match(denied.deny, /dumping the environment/)
+  const audit = (await worker.request('vault.audit')).records
+  assert.equal(audit[0].action, 'guard.deny')
+  assert.equal(audit[0].detail, 'devin chat exec')
+  await worker.deactivate()
+  assert.equal(await request(status.socketPath, { op: 'ping' }, 300), null, 'socket closed on deactivate')
+})
+
+async function agentStatus(worker: Awaited<ReturnType<typeof start>>['worker'], agent: 'claude' | 'devin') {
+  const status = await worker.request('vault.integration')
+  const found = status.agents.find((entry) => entry.agent === agent)
+  assert.ok(found, agent)
+  return { status, agent: found }
+}
+
 test('worker: installs and removes the Claude Code hooks', async () => {
   const { worker } = await start()
-  assert.equal((await worker.request('vault.integration')).installed, false)
-  const installed = await worker.request('vault.installClaude')
+  assert.equal((await agentStatus(worker, 'claude')).agent.installed, false)
+  const installed = await worker.request('vault.installHooks', { agent: 'claude' })
   assert.match(installed.message, /Installed Vault hooks/)
-  const status = await worker.request('vault.integration')
-  assert.equal(status.installed, true)
-  assert.ok(status.settingsPath.startsWith(runtimeDir))
+  const { status, agent } = await agentStatus(worker, 'claude')
+  assert.equal(agent.installed, true)
+  assert.equal(agent.settingsPath, join(runtimeDir, 'claude', 'settings.json'))
   assert.equal((await stat(status.scriptPath)).mode & 0o777, 0o700)
-  const settings = JSON.parse(await readFile(status.settingsPath, 'utf8'))
+  const settings = JSON.parse(await readFile(agent.settingsPath, 'utf8'))
   assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /pre-tool-use --socket/)
-  assert.match((await worker.request('vault.removeClaude')).message, /Removed 2 Vault hook group/)
-  assert.equal((await worker.request('vault.integration')).installed, false)
+  assert.equal((await agentStatus(worker, 'devin')).agent.installed, false, 'agents are independent')
+  assert.match((await worker.request('vault.removeHooks', { agent: 'claude' })).message, /Removed 2 Vault entries/)
+  assert.equal((await agentStatus(worker, 'claude')).agent.installed, false)
+  await worker.deactivate()
+})
+
+test('worker: installs and removes the Devin hooks and permission rules', async () => {
+  const { worker } = await start()
+  const installed = await worker.request('vault.installHooks', { agent: 'devin' })
+  assert.match(installed.message, /Devin chat sessions/)
+  const { agent } = await agentStatus(worker, 'devin')
+  assert.equal(agent.settingsPath, join(runtimeDir, 'config', 'devin', 'config.json'))
+  const settings = JSON.parse(await readFile(agent.settingsPath, 'utf8'))
+  assert.equal(settings.hooks.PreToolUse[0].matcher, '^(exec|read)$')
+  assert.equal(settings.permissions.allow.length, 2)
+  assert.match((await worker.request('vault.removeHooks', { agent: 'devin' })).message, /Removed 3 Vault entries/)
+  assert.deepEqual(JSON.parse(await readFile(agent.settingsPath, 'utf8')), {})
+  await assert.rejects(worker.request('vault.installHooks', { agent: 'codex' as 'devin' }), /unknown agent/)
   await worker.deactivate()
 })
 

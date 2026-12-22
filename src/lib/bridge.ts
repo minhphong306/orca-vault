@@ -1,6 +1,6 @@
 /**
- * Agent bridge: a unix socket the Claude Code hook script talks to, so chat agents (which Orca
- * does not hook) get the same injection and leak guard as terminal agents.
+ * Agent bridge: a unix socket the hook script (Claude Code, Devin) talks to, so chat agents (which
+ * Orca does not hook) get the same injection and leak guard as terminal agents.
  *
  * Local IPC only: the socket lives in a 0700 per-user directory and is itself 0600. Protocol: one
  * newline-terminated JSON request per connection, one JSON line back.
@@ -13,14 +13,24 @@ import { ensurePrivateDir, privateBaseDir } from './fsutil.ts'
 export const MAX_REQUEST_BYTES = 256 * 1024
 const SOCKET_TIMEOUT_MS = 3000
 
-export type EnvRequest = { op: 'env'; cwd?: string; session?: string }
-export type GuardRequest = { op: 'guard'; cwd?: string; session?: string; tool?: string; input?: unknown }
+/** Which agent's hook is asking; an unknown value counts as `claude`, the original client. */
+export type BridgeAgent = 'claude' | 'devin'
+export type EnvRequest = { op: 'env'; agent?: BridgeAgent; cwd?: string; session?: string }
+export type GuardRequest = {
+  op: 'guard'
+  agent?: BridgeAgent
+  cwd?: string
+  session?: string
+  tool?: string
+  input?: unknown
+}
 export type PingRequest = { op: 'ping' }
 export type BridgeRequest = EnvRequest | GuardRequest | PingRequest
 
 export type BridgeHandlers = {
   env(request: EnvRequest): Promise<{ exports: Record<string, string> }>
-  guard(request: GuardRequest): Promise<{ deny: string | null }>
+  /** `inject`: whether this workspace has secrets to inject, so Devin knows to prefix the call. */
+  guard(request: GuardRequest): Promise<{ deny: string | null; inject?: boolean }>
 }
 
 export function defaultSocketPath(env: NodeJS.ProcessEnv = process.env): string {
