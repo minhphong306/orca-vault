@@ -1,0 +1,21 @@
+{
+  "name": "orca-vault",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Encrypted secret vault plugin for Orca coding agents",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "types": "orca-ide plugin types .",
+    "typecheck": "tsc -p .",
+    "test": "orca-ide plugin test .",
+    "check": "orca-ide plugin check .",
+    "validate": "orca-ide plugin validate .",
+    "verify": "npm run validate && npm run typecheck && npm test && npm run check",
+    "dev": "orca-ide plugin dev watch ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}

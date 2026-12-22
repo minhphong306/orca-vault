@@ -1,0 +1,38 @@
+# Security policy
+
+## Threat model
+
+Orca Vault is built to keep credentials **out of agent transcripts, chat history, launch
+commands and repositories**, and encrypted at rest.
+
+| Threat | Mitigation |
+|---|---|
+| A secret pasted into chat is kept in transcripts or synced logs | Injection and hand-offs mean the value is never typed into chat |
+| An agent writes a secret into `.env` and commits it | Values reach agents through the environment or substitution, never as text to copy |
+| An agent prints a secret while debugging (`printenv`, `echo $TOKEN`, `cat file`) | Leak guard refuses the tool call (Claude Code) and explains the safe alternative |
+| Secrets readable on disk | OS-keyring encryption; hand-off files are `0600`, short-lived and swept |
+| Another local user reads hand-off files | Per-user runtime directory, `0700`, ownership and symlink checks, `O_EXCL` creates |
+| Stale secret served after rotation | Cache entries are tied to the secret's version; edits invalidate them |
+| Partial writes lose a working secret | New material is written first; stale material is removed only after the index is saved |
+
+### Out of scope
+
+- A **malicious or prompt-injected agent**. Any secret an agent can use, it can exfiltrate. The
+  leak guard is pattern-based and stops accidents, not adversaries.
+- Malware running as your user. It can read Orca's process memory, your keyring session and your
+  environment.
+- Agents other than Claude Code for the leak guard: Orca only lets Claude Code's tool calls be
+  refused.
+
+## Recommendations
+
+- Use narrowly scoped, short-lived tokens (fine-grained GitHub PATs, restricted API keys).
+- Prefer injection for tokens agents always need, and hand-offs for one-off secrets.
+- Keep `cacheTtlSeconds` low and `prewarm` off unless launch latency matters to you.
+- Rotate any token that ever appeared in a transcript.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for a security problem. Email the maintainer with a
+description, steps to reproduce and the affected version. You can expect an acknowledgement within
+7 days.

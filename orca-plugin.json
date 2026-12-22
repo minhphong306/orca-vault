@@ -1,0 +1,87 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-vault",
+  "name": "Vault",
+  "version": "0.1.0",
+  "description": "Encrypted secret vault for coding agents: inject secrets into agent launches, hand them off through private expiring files, and stop agents from printing them into transcripts.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "vault",
+        "title": "Vault",
+        "icon": "database",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "vault.status", "title": "Vault: Show status" },
+      { "id": "vault.cleanup", "title": "Vault: Clean up expired hand-offs" },
+      { "id": "vault.lock", "title": "Vault: Clear cached values from memory" }
+    ],
+    "hooks": [
+      { "event": "agent.launch.before" },
+      { "event": "agent.tool.before" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "vault",
+        "text": "vault",
+        "icon": "database",
+        "tooltip": "Vault",
+        "command": "vault.status"
+      }
+    ],
+    "settings": [
+      {
+        "key": "injectByDefault",
+        "title": "Inject new secrets into agent launches",
+        "description": "New secrets start with 'Inject into agent launches' on.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "leakGuard",
+        "title": "Leak guard",
+        "description": "Refuse agent tool calls that would print a vault secret (printenv, echo $TOKEN, cat on a hand-off file). Best effort; Claude Code honours it.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "handoffTtlMinutes",
+        "title": "Hand-off lifetime (minutes)",
+        "description": "How long a hand-off file lives before it is deleted (1 to 1440).",
+        "type": "number",
+        "default": 60
+      },
+      {
+        "key": "cacheTtlSeconds",
+        "title": "In-memory cache (seconds)",
+        "description": "How long a decrypted value stays in the worker's memory for fast launches. 0 disables the cache (max 3600).",
+        "type": "number",
+        "default": 120
+      },
+      {
+        "key": "prewarm",
+        "title": "Prewarm injected secrets",
+        "description": "Decrypt injected secrets ahead of time so the first launch is instant. Keeps plaintext in memory for the cache lifetime.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "secrets:own" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "workspace:read" }
+  ]
+}
