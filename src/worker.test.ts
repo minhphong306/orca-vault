@@ -6,22 +6,40 @@ import { join } from 'node:path'
 import { afterEach, assert, beforeEach, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { SaveInput } from './protocol.ts'
 import * as main from './worker.ts'
+// @ts-expect-error plain JS module without typings
+import { request } from './hook/orca-vault-hook.mjs'
 
 let runtimeDir = ''
-const savedRuntimeDir = process.env.XDG_RUNTIME_DIR
+// Every path the worker touches goes under one temp dir: never the real ~/.claude or runtime dir.
+const ISOLATED = ['XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME'] as const
+const saved = Object.fromEntries(ISOLATED.map((name) => [name, process.env[name]]))
 
 beforeEach(async () => {
   runtimeDir = await mkdtemp(join(tmpdir(), 'orca-vault-worker-'))
   process.env.XDG_RUNTIME_DIR = runtimeDir
+  process.env.CLAUDE_CONFIG_DIR = join(runtimeDir, 'claude')
+  process.env.XDG_DATA_HOME = join(runtimeDir, 'share')
 })
 
 afterEach(async () => {
-  if (savedRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR
-  else process.env.XDG_RUNTIME_DIR = savedRuntimeDir
+  for (const name of ISOLATED) {
+    if (saved[name] === undefined) delete process.env[name]
+    else process.env[name] = saved[name]
+  }
   await rm(runtimeDir, { recursive: true, force: true })
 })
 
-const KEYRING = { 'secrets.protection': { status: 'os-keyring' } }
+const WORK_ID = 'identity:wt2:local:work'
+const WORK_PATH = '/home/me/orca/workspaces/repo/work'
+const KEYRING = {
+  'secrets.protection': { status: 'os-keyring' },
+  'workspace.list': {
+    workspaces: [
+      { id: WORK_ID, kind: 'worktree', name: 'work', path: WORK_PATH, branch: 'work', hostId: 'local' }
+    ],
+    truncated: false
+  }
+}
 
 async function start(options: Parameters<typeof mockHost>[0] = {}) {
   const host = mockHost({ ...options, results: { ...KEYRING, ...options.results } })
@@ -221,5 +239,62 @@ test('worker: a storage failure surfaces instead of half-saving', async () => {
   })
   await assert.rejects(worker.request('vault.save', save({})))
   assert.equal((await worker.request('vault.list', {})).secrets.length, 0)
+  await worker.deactivate()
+})
+
+test('worker: launch hooks match workspace secrets whatever form the id takes', async () => {
+  const { worker } = await start()
+  await worker.request('vault.save', save({}))
+  await worker.request('vault.save', save({ value: 'ghp_work', scope: 'workspace', workspaceId: WORK_ID }))
+  for (const id of [WORK_ID, `3b55bc16::${WORK_PATH}`]) {
+    const decision = await worker.hooks.fire('agent.launch.before', launch(id))
+    if (decision.kind === 'continue') assert.deepEqual(decision.event.env, { GITHUB_TOKEN: 'ghp_work' }, id)
+  }
+  await worker.deactivate()
+})
+
+test('worker: the bridge serves chat agents by working directory', async () => {
+  const { worker } = await start()
+  await worker.request('vault.save', save({}))
+  await worker.request('vault.save', save({ value: 'ghp_work', scope: 'workspace', workspaceId: WORK_ID }))
+  await worker.request('vault.save', save({ key: 'OFF', value: 'nope', inject: false }))
+  const status = await worker.request('vault.integration')
+  assert.equal(status.listening, true)
+  assert.ok(status.socketPath.startsWith(runtimeDir))
+
+  const inWork = await request(status.socketPath, { op: 'env', cwd: `${WORK_PATH}/src`, session: 's1' })
+  assert.deepEqual(inWork, { exports: { GITHUB_TOKEN: 'ghp_work' } })
+  const elsewhere = await request(status.socketPath, { op: 'env', cwd: '/tmp', session: 's1' })
+  assert.deepEqual(elsewhere, { exports: { GITHUB_TOKEN: 'ghp_global' } })
+  const injections = (await worker.request('vault.audit')).records.filter((r) => r.action === 'inject')
+  assert.equal(injections.length, 1, 'one activity line per chat session')
+
+  const denied = await request(status.socketPath, { op: 'guard', cwd: WORK_PATH, tool: 'Bash', input: { command: 'echo $GITHUB_TOKEN' } })
+  assert.match(denied.deny, /print GITHUB_TOKEN/)
+  const allowed = await request(status.socketPath, { op: 'guard', cwd: WORK_PATH, tool: 'Bash', input: { command: 'ls' } })
+  assert.deepEqual(allowed, { deny: null })
+  await worker.deactivate()
+  assert.equal(await request(status.socketPath, { op: 'ping' }, 300), null, 'socket closed on deactivate')
+})
+
+test('worker: installs and removes the Claude Code hooks', async () => {
+  const { worker } = await start()
+  assert.equal((await worker.request('vault.integration')).installed, false)
+  const installed = await worker.request('vault.installClaude')
+  assert.match(installed.message, /Installed Vault hooks/)
+  const status = await worker.request('vault.integration')
+  assert.equal(status.installed, true)
+  assert.ok(status.settingsPath.startsWith(runtimeDir))
+  assert.equal((await stat(status.scriptPath)).mode & 0o777, 0o700)
+  const settings = JSON.parse(await readFile(status.settingsPath, 'utf8'))
+  assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /pre-tool-use --socket/)
+  assert.match((await worker.request('vault.removeClaude')).message, /Removed 2 Vault hook group/)
+  assert.equal((await worker.request('vault.integration')).installed, false)
+  await worker.deactivate()
+})
+
+test('worker: the bridge can be turned off', async () => {
+  const { worker } = await start({ settings: { chatBridge: false } })
+  assert.equal((await worker.request('vault.integration')).listening, false)
   await worker.deactivate()
 })

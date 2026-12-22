@@ -13,6 +13,7 @@ import {
   Heading,
   host,
   Input,
+  KeyValue,
   on,
   plugin,
   RadioGroup,
@@ -31,7 +32,7 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import type { AuditRecord, HandoffView, SaveInput, SecretView, VaultList } from './protocol.ts'
+import type { AuditRecord, HandoffView, IntegrationStatus, SaveInput, SecretView, VaultList } from './protocol.ts'
 
 export const REVEAL_MS = 30_000
 
@@ -60,6 +61,7 @@ const lastHandoff = atom<LastHandoff | null>(null)
 const notice = atom<Notice | null>(null)
 const audit = atom<AuditRecord[] | null>(null)
 const busy = atom(false)
+const integration = atom<IntegrationStatus | null>(null)
 
 const revealTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -229,6 +231,22 @@ function clearActivity(): Promise<void> {
   })
 }
 
+async function refreshIntegration(): Promise<void> {
+  try {
+    set(integration, await plugin.request('vault.integration'))
+  } catch (error) {
+    fail(error)
+  }
+}
+
+function setClaudeHooks(install: boolean): Promise<void> {
+  return act(async () => {
+    const { message: text } = await plugin.request(install ? 'vault.installClaude' : 'vault.removeClaude')
+    set(notice, { tone: 'success', text })
+    await refreshIntegration()
+  })
+}
+
 // ---------- lifecycle ----------
 
 export function setup(ctx: PanelContext): () => void {
@@ -256,6 +274,7 @@ export function setup(ctx: PanelContext): () => void {
     .catch(() => undefined)
     .then(refresh)
   if (read(tab) === 'activity') void refreshAudit()
+  if (read(tab) === 'agents') void refreshIntegration()
   return () => {
     for (const timer of revealTimers.values()) clearTimeout(timer)
     revealTimers.clear()
@@ -501,6 +520,66 @@ const ACTION_LABELS: Record<AuditRecord['action'], string> = {
   'guard.deny': 'leak blocked'
 }
 
+function AgentsTab() {
+  const status = read(integration)
+  const working = read(busy)
+  if (!status) return <Text muted>Loading…</Text>
+  const ready = status.installed && status.listening
+  return (
+    <Stack gap="sm">
+      <Text size="sm">
+        Orca hooks terminal agents itself. Chat agents are not hooked, so for Claude Code chats Vault adds two
+        Claude Code hooks that fetch secrets from this worker over a private local socket. They only act inside
+        Orca chat sessions, and no value is ever written to disk.
+      </Text>
+      <Callout
+        tone={ready ? 'success' : status.installed ? 'warning' : 'neutral'}
+        title={ready ? 'Claude Code chats are covered' : status.installed ? 'Hooks installed, bridge off' : 'Not installed'}
+        icon={ready ? 'check' : 'info'}
+      >
+        {status.error
+          ? `Cannot read ${status.settingsPath}: ${status.error}`
+          : ready
+            ? 'New Claude chat sessions get injected secrets and the leak guard.'
+            : status.installed
+              ? 'Turn on the Chat agent bridge setting so the hooks can reach the vault.'
+              : 'Install the hooks to give Claude chat sessions injection and the leak guard.'}
+      </Callout>
+      <KeyValue
+        label="Claude Code integration"
+        items={[
+          { label: 'Hooks', value: status.installed ? 'installed' : 'not installed', tone: status.installed ? 'success' : 'neutral' },
+          { label: 'Bridge', value: status.listening ? 'listening' : status.bridgeEnabled ? 'not running' : 'off', tone: status.listening ? 'success' : 'warning' },
+          { label: 'Settings file', value: status.settingsPath, code: true },
+          { label: 'Hook script', value: status.scriptPath, code: true },
+          { label: 'Socket', value: status.socketPath, code: true }
+        ]}
+      />
+      {status.installed ? null : (
+        <CodeView label="Entries Install adds to settings.json" code={status.preview} language="json" maxHeight="md" />
+      )}
+      <Row gap="xs">
+        {status.installed ? (
+          <Button tone="danger" variant="outline" icon="remove" disabled={working} onPress={() => setClaudeHooks(false)}>
+            Remove hooks
+          </Button>
+        ) : (
+          <Button tone="accent" icon="add" disabled={working || Boolean(status.error)} onPress={() => setClaudeHooks(true)}>
+            Install hooks
+          </Button>
+        )}
+        <Button variant="ghost" icon="refresh" onPress={refreshIntegration}>
+          Refresh
+        </Button>
+      </Row>
+      <Text size="xs" muted>
+        Install backs up settings.json first and only touches Vault's own entries. Sessions started before installing
+        are not covered.
+      </Text>
+    </Stack>
+  )
+}
+
 function ActivityTab() {
   const records = read(audit)
   return (
@@ -570,6 +649,7 @@ export default function Panel() {
           onChange={(value) => {
             set(tab, value)
             if (value === 'activity') void refreshAudit()
+            if (value === 'agents') void refreshIntegration()
           }}
         >
           <Tab value="secrets" label="Secrets" icon="database">
@@ -577,6 +657,9 @@ export default function Panel() {
           </Tab>
           <Tab value="handoffs" label={`Hand-offs${data.handoffs.length ? ` (${data.handoffs.length})` : ''}`} icon="file">
             <HandoffsTab data={data} />
+          </Tab>
+          <Tab value="agents" label="Agents" icon="agent">
+            <AgentsTab />
           </Tab>
           <Tab value="activity" label="Activity" icon="activity">
             <ActivityTab />

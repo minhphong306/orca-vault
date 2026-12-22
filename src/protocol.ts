@@ -77,6 +77,19 @@ export type VaultList = {
   defaults: { inject: boolean }
 }
 
+/** The Claude Code hooks that bring injection and the leak guard to Orca chat agents. */
+export type IntegrationStatus = {
+  installed: boolean
+  bridgeEnabled: boolean
+  listening: boolean
+  settingsPath: string
+  scriptPath: string
+  socketPath: string
+  /** The hook entries Install adds, as JSON. */
+  preview: string
+  error?: string
+}
+
 export type VerifyResult = { ok: true; length: number } | { ok: false; error: string }
 
 declare module 'orca' {
@@ -95,6 +108,10 @@ declare module 'orca' {
     'vault.revokeHandoff': { input: { id: string }; output: { revoked: boolean } }
     'vault.audit': { output: { records: AuditRecord[] } }
     'vault.clearAudit': { output: { ok: true } }
+    'vault.integration': { output: IntegrationStatus }
+    /** Writes the Vault hooks into Claude Code's user settings (backed up first). */
+    'vault.installClaude': { output: { message: string } }
+    'vault.removeClaude': { output: { message: string } }
   }
   interface PluginPanelEvents {
     /** Something the panel shows changed; it refetches that part. */

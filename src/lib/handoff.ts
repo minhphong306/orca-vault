@@ -1,8 +1,9 @@
-import { chmod, lstat, mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import { readdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { StorageApi } from 'orca/host'
 import type { HandoffView } from '../protocol.ts'
+import { ensurePrivateDir } from './fsutil.ts'
 import { Mutex } from './mutex.ts'
 
 export const HANDOFFS_KEY = 'vault.handoffs'
@@ -85,7 +86,7 @@ export class HandoffManager {
   async create(secret: { id: string; key: string }, value: string, ttlMs: number): Promise<HandoffRecord> {
     await this.ready()
     return this.mutex.run(async () => {
-      await this.ensureDir()
+      await ensurePrivateDir(this.dir)
       const id = randomBytes(8).toString('hex')
       const path = join(this.dir, `${secret.key}-${id}${HANDOFF_SUFFIX}`)
       // `wx`: never follow or overwrite something already at the path.
@@ -187,20 +188,6 @@ export class HandoffManager {
     }, delay)
     // Never keep the worker alive just to delete a file; the startup sweep catches up.
     this.timer.unref?.()
-  }
-
-  /** Creates the directory 0700, refusing a symlink or a directory someone else owns. */
-  private async ensureDir(): Promise<void> {
-    await mkdir(this.dir, { recursive: true, mode: 0o700 })
-    const info = await lstat(this.dir)
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error(`hand-off directory ${this.dir} is not a plain directory`)
-    }
-    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-    if (uid !== undefined && info.uid !== uid) {
-      throw new Error(`hand-off directory ${this.dir} belongs to another user`)
-    }
-    if ((info.mode & 0o777) !== 0o700) await chmod(this.dir, 0o700)
   }
 
   private async unlinkQuietly(path: string): Promise<boolean> {

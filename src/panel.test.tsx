@@ -108,3 +108,36 @@ test('panel: warns when the OS keyring is unavailable', async () => {
   assert.ok(view.summary().some((line) => /OS keyring unavailable/.test(line)))
   await view.unmount()
 })
+
+test('panel: Agents tab previews and installs the Claude Code hooks', async () => {
+  let installed = false
+  const status = () => ({
+    installed,
+    bridgeEnabled: true,
+    listening: true,
+    settingsPath: '/home/me/.claude/settings.json',
+    scriptPath: '/home/me/.local/share/orca-vault/orca-vault-hook.mjs',
+    socketPath: '/run/user/1000/orca-vault/agent.sock',
+    preview: '{"hooks":{"SessionStart":[]}}'
+  })
+  const host = mockHost({
+    requests: {
+      'vault.list': () => ({ secrets: [], handoffs: [], protection: 'os-keyring', defaults: { inject: false } }),
+      'vault.integration': () => status(),
+      'vault.installClaude': () => {
+        installed = true
+        return { message: 'Installed Vault hooks into /home/me/.claude/settings.json.' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.select({ label: 'Vault sections' }, 'agents')
+  await view.settled()
+  assert.ok(view.find({ label: 'Entries Install adds to settings.json' }), 'preview shown before install')
+  await view.press({ text: 'Install hooks' })
+  assert.ok(view.find({ text: /Installed Vault hooks/ }))
+  assert.ok(view.find({ text: 'Remove hooks' }))
+  assert.equal(view.find({ label: 'Entries Install adds to settings.json' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

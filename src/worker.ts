@@ -1,15 +1,28 @@
 // Vault worker: the secret index, value resolution, private hand-offs, env injection into agent
 // launches (`agent.launch.before`) and the leak guard (`agent.tool.before`).
 // Orca transpiles this file when it loads: there is no build step.
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { HookContinue, OrcaWorkerApi } from 'orca/worker'
-import type { Protection, SaveInput, SecretView, VaultList } from './protocol.ts'
+import type { IntegrationStatus, Protection, SaveInput, SecretView, VaultList } from './protocol.ts'
 import { AuditLog } from './lib/audit.ts'
+import { BridgeServer, defaultSocketPath } from './lib/bridge.ts'
+import {
+  claudeSettingsPath,
+  defaultScriptPath,
+  hasVaultHooks,
+  installHooks,
+  installScript,
+  readClaudeSettings,
+  removeHooks,
+  vaultHookGroups
+} from './lib/claude-hooks.ts'
+import { privateBaseDir } from './lib/fsutil.ts'
 import { checkToolCall } from './lib/guard.ts'
 import { HandoffManager, handoffMessage } from './lib/handoff.ts'
 import { envProvider, resolveEnvRef, Resolver, storedProvider, valueKey } from './lib/resolver.ts'
 import { type SecretEntry, SecretStore } from './lib/store.ts'
+import { WorkspaceIndex } from './lib/workspaces.ts'
 import {
   canonicalEnvRef,
   conflict,
@@ -33,6 +46,7 @@ export type Settings = {
   prewarm: boolean
   handoffTtlMinutes: number
   leakGuard: boolean
+  chatBridge: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -40,7 +54,8 @@ export const DEFAULT_SETTINGS: Settings = {
   cacheTtlSeconds: 120,
   prewarm: false,
   handoffTtlMinutes: 60,
-  leakGuard: true
+  leakGuard: true,
+  chatBridge: true
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -61,16 +76,13 @@ export function readSettings(raw: Record<string, unknown>): Settings {
     cacheTtlSeconds: number('cacheTtlSeconds', 0, 3600),
     prewarm: flag('prewarm'),
     handoffTtlMinutes: number('handoffTtlMinutes', 1, 24 * 60),
-    leakGuard: flag('leakGuard')
+    leakGuard: flag('leakGuard'),
+    chatBridge: flag('chatBridge')
   }
 }
 
-/** A per-user directory nobody else can list: the runtime dir when there is one. */
 export function defaultHandoffDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.XDG_RUNTIME_DIR) return join(env.XDG_RUNTIME_DIR, 'orca-vault-handoffs')
-  if (env.ORCA_USER_DATA_PATH) return join(env.ORCA_USER_DATA_PATH, 'orca-vault-handoffs')
-  const uid = typeof process.getuid === 'function' ? `-${process.getuid()}` : ''
-  return join(tmpdir(), `orca-vault-handoffs${uid}`)
+  return join(privateBaseDir(env), 'orca-vault-handoffs')
 }
 
 type Disposer = () => void | Promise<void>
@@ -96,6 +108,96 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
   const handoffs = new HandoffManager(orca.storage, defaultHandoffDir(), () => post('handoffs'), log)
   const audit = new AuditLog(orca.storage, () => post('audit'), log)
+  const workspaces = new WorkspaceIndex(async () => {
+    const { workspaces: rows } = await orca.host.call('workspace.list')
+    return rows.map((row) => ({ id: row.id, path: row.path }))
+  })
+  const hookPaths = { scriptPath: defaultScriptPath(), socketPath: defaultSocketPath() }
+  const bundledScript = fileURLToPath(new URL('./hook/orca-vault-hook.mjs', import.meta.url))
+  /** Chat sessions already recorded as injected, so the log gets one line per session. */
+  const injectedSessions = new Set<string>()
+
+  const bridge = new BridgeServer(
+    hookPaths.socketPath,
+    {
+      env: async (request) => {
+        await store.ready()
+        const workspaceId = request.cwd ? await workspaces.forPath(request.cwd) : null
+        const { values, injected } = await resolveWithin(store.injectable(workspaceId), {})
+        const session = request.session || 'unknown'
+        if (injected.length && !injectedSessions.has(session)) {
+          if (injectedSessions.size > 500) injectedSessions.clear()
+          injectedSessions.add(session)
+          audit.record('inject', injected, `claude chat${workspaceId ? ` in ${workspaceId}` : ''}`)
+        }
+        return { exports: values }
+      },
+      guard: async (request) => {
+        if (!settings.leakGuard) return { deny: null }
+        await store.ready()
+        const workspaceId = request.cwd ? await workspaces.forPath(request.cwd) : null
+        return { deny: guard(request.input, workspaceId, `claude chat ${request.tool ?? ''}`.trim()) }
+      }
+    },
+    log
+  )
+
+  async function syncBridge(): Promise<void> {
+    try {
+      if (settings.chatBridge && !bridge.listening) await bridge.start()
+      else if (!settings.chatBridge && bridge.listening) await bridge.stop()
+    } catch (error) {
+      log(`agent bridge unavailable: ${errorMessage(error)}`)
+    }
+  }
+
+  /**
+   * Resolves secrets in parallel under one deadline: the slowest secret bounds the wait, not the
+   * sum. A secret that fails or runs late is skipped and logged, never fatal.
+   */
+  async function resolveWithin(
+    entries: SecretEntry[],
+    present: Record<string, string>
+  ): Promise<{ values: Record<string, string>; injected: string[] }> {
+    const todo = entries.filter((entry) => present[entry.key] === undefined)
+    const values: Record<string, string> = {}
+    const injected: string[] = []
+    if (!todo.length) return { values, injected }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), HOOK_BUDGET_MS)
+    })
+    const results = await Promise.all(
+      todo.map((entry) =>
+        Promise.race([
+          resolver.resolve(entry).then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error: errorMessage(error) })
+          ),
+          deadline
+        ])
+      )
+    )
+    clearTimeout(timer)
+    results.forEach((result, index) => {
+      const key = todo[index].key
+      if (result === 'timeout') log(`inject ${key} skipped: over the ${HOOK_BUDGET_MS} ms budget`)
+      else if (!result.ok) log(`inject ${key} skipped: ${result.error}`)
+      else if (result.value) {
+        values[key] = result.value
+        injected.push(key)
+      }
+    })
+    return { values, injected }
+  }
+
+  /** The leak guard's verdict for one tool call in a workspace; records a refusal. */
+  function guard(input: unknown, workspaceId: string | null, who: string): string | null {
+    const injectedKeys = store.injectable(workspaceId).map((entry) => entry.key)
+    const reason = checkToolCall(input, { injectedKeys, handoffPaths: handoffs.activePaths() })
+    if (reason) audit.record('guard.deny', injectedKeys, who)
+    return reason
+  }
 
   // ---------- background state ----------
 
@@ -156,6 +258,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void refreshSettings().then(() => {
       resolver.sweep()
       prewarm()
+      return syncBridge()
     })
   })
 
@@ -167,6 +270,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     () => settingsSub.dispose(),
     () => handoffs.dispose(),
     () => resolver.forget(),
+    () => bridge.stop(),
     () => audit.flush()
   ]
 
@@ -343,7 +447,51 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true as const }
   })
 
+  // ---------- Claude Code integration (chat agents) ----------
+
+  async function integrationStatus(): Promise<IntegrationStatus> {
+    const settingsPath = claudeSettingsPath()
+    let installed = false
+    let error: string | undefined
+    try {
+      installed = hasVaultHooks(await readClaudeSettings(settingsPath))
+    } catch (cause) {
+      error = errorMessage(cause)
+    }
+    const status: IntegrationStatus = {
+      installed,
+      bridgeEnabled: settings.chatBridge,
+      listening: bridge.listening,
+      settingsPath,
+      scriptPath: hookPaths.scriptPath,
+      socketPath: hookPaths.socketPath,
+      preview: JSON.stringify({ hooks: vaultHookGroups(hookPaths) }, null, 2)
+    }
+    if (error) status.error = error
+    return status
+  }
+
+  async function installClaude(): Promise<string> {
+    const { backup } = await installHooks({ settingsPath: claudeSettingsPath(), scriptSource: bundledScript, paths: hookPaths })
+    await syncBridge()
+    return `Installed Vault hooks into ${claudeSettingsPath()}${backup ? ` (backup: ${backup})` : ''}. New Claude chat sessions in Orca pick them up.`
+  }
+
+  async function removeClaude(): Promise<string> {
+    const { removed, backup } = await removeHooks({ settingsPath: claudeSettingsPath() })
+    return removed
+      ? `Removed ${removed} Vault hook group(s) from ${claudeSettingsPath()} (backup: ${backup}).`
+      : 'No Vault hooks were installed.'
+  }
+
+  orca.panels.handle('vault.integration', () => integrationStatus())
+  orca.panels.handle('vault.installClaude', async () => ({ message: await installClaude() }))
+  orca.panels.handle('vault.removeClaude', async () => ({ message: await removeClaude() }))
+
   // ---------- commands ----------
+
+  orca.commands.register('vault.installClaude', () => installClaude())
+  orca.commands.register('vault.removeClaude', () => removeClaude())
 
   orca.commands.register('vault.status', async () => {
     await Promise.all([store.ready(), handoffs.ready()])
@@ -373,55 +521,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.hooks.on('agent.launch.before', async (event, next): Promise<HookContinue> => {
     await store.ready()
-    const where = `agent=${event.agent} workspace=${event.workspaceId ?? 'none'}`
-    const todo = store.injectable(event.workspaceId).filter((entry) => event.env[entry.key] === undefined)
-    if (!todo.length) {
-      log(`launch ${where}: nothing to inject`)
-      return next(event)
-    }
-
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), HOOK_BUDGET_MS)
-    })
-    // In parallel: the slowest secret bounds the launch, not the sum of them.
-    const results = await Promise.all(
-      todo.map((entry) =>
-        Promise.race([
-          resolver.resolve(entry).then(
-            (value) => ({ ok: true as const, value }),
-            (error: unknown) => ({ ok: false as const, error: errorMessage(error) })
-          ),
-          deadline
-        ])
-      )
-    )
-    clearTimeout(timer)
-
-    const env = { ...event.env }
-    const injected: string[] = []
-    results.forEach((result, index) => {
-      const key = todo[index].key
-      if (result === 'timeout') log(`inject ${key} skipped: over the ${HOOK_BUDGET_MS} ms budget`)
-      else if (!result.ok) log(`inject ${key} skipped: ${result.error}`)
-      else if (result.value) {
-        env[key] = result.value
-        injected.push(key)
-      }
-    })
-    log(`launch ${where}: injected [${injected.join(', ')}]`)
+    const workspaceId = await workspaces.canonical(event.workspaceId).catch(() => event.workspaceId)
+    const where = `agent=${event.agent} workspace=${event.workspaceId ?? 'none'}${workspaceId !== event.workspaceId ? ` (${workspaceId ?? 'unknown'})` : ''}`
+    const { values, injected } = await resolveWithin(store.injectable(workspaceId), event.env)
+    log(`launch ${where}: ${injected.length ? `injected [${injected.join(', ')}]` : 'nothing to inject'}`)
     if (!injected.length) return next(event)
-    audit.record('inject', injected, `${event.agent}${event.workspaceId ? ` in ${event.workspaceId}` : ''}`)
-    return next({ ...event, env })
+    audit.record('inject', injected, `${event.agent}${workspaceId ? ` in ${workspaceId}` : ''}`)
+    return next({ ...event, env: { ...event.env, ...values } })
   })
 
   orca.hooks.on('agent.tool.before', async (event, next) => {
     if (!settings.leakGuard) return next(event)
-    const injectedKeys = store.injectable(event.workspaceId).map((entry) => entry.key)
-    const reason = checkToolCall(event.input, { injectedKeys, handoffPaths: handoffs.activePaths() })
-    if (!reason) return next(event)
-    audit.record('guard.deny', injectedKeys, `${event.agent} ${event.tool}`)
-    return { deny: reason }
+    const workspaceId = await workspaces.canonical(event.workspaceId).catch(() => event.workspaceId)
+    const reason = guard(event.input, workspaceId, `${event.agent} ${event.tool}`)
+    return reason ? { deny: reason } : next(event)
   })
 
   // ---------- startup ----------
@@ -433,6 +546,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   handoffs.sweep({ orphans: true }).catch((error: unknown) => log(`startup sweep failed: ${errorMessage(error)}`))
   scheduleStatus()
   prewarm()
+  await syncBridge()
+  // Keep the installed hook script in step with this version of the plugin.
+  integrationStatus()
+    .then((status) => (status.installed ? installScript(bundledScript, hookPaths.scriptPath) : undefined))
+    .catch((error: unknown) => log(`hook script refresh failed: ${errorMessage(error)}`))
 }
 
 export async function deactivate(): Promise<void> {

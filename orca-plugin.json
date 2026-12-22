@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "orca-vault",
   "name": "Vault",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Encrypted secret vault for coding agents: inject secrets into agent launches, hand them off through private expiring files, and stop agents from printing them into transcripts.",
   "license": "MIT",
   "engines": {
@@ -22,13 +22,34 @@
       }
     ],
     "commands": [
-      { "id": "vault.status", "title": "Vault: Show status" },
-      { "id": "vault.cleanup", "title": "Vault: Clean up expired hand-offs" },
-      { "id": "vault.lock", "title": "Vault: Clear cached values from memory" }
+      {
+        "id": "vault.status",
+        "title": "Vault: Show status"
+      },
+      {
+        "id": "vault.cleanup",
+        "title": "Vault: Clean up expired hand-offs"
+      },
+      {
+        "id": "vault.lock",
+        "title": "Vault: Clear cached values from memory"
+      },
+      {
+        "id": "vault.installClaude",
+        "title": "Vault: Install Claude Code hooks (chat agents)"
+      },
+      {
+        "id": "vault.removeClaude",
+        "title": "Vault: Remove Claude Code hooks"
+      }
     ],
     "hooks": [
-      { "event": "agent.launch.before" },
-      { "event": "agent.tool.before" }
+      {
+        "event": "agent.launch.before"
+      },
+      {
+        "event": "agent.tool.before"
+      }
     ],
     "statusBarItems": [
       {
@@ -74,14 +95,31 @@
         "description": "Decrypt injected secrets ahead of time so the first launch is instant. Keeps plaintext in memory for the cache lifetime.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "chatBridge",
+        "title": "Chat agent bridge",
+        "description": "Serve injection and the leak guard to Orca chat agents through a private local socket, used by the Claude Code hooks (Vault: Install Claude Code hooks).",
+        "type": "boolean",
+        "default": true
       }
     ]
   },
   "capabilities": [
-    { "kind": "secrets:own" },
-    { "kind": "storage:own" },
-    { "kind": "settings:own" },
-    { "kind": "notifications:show" },
-    { "kind": "workspace:read" }
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    }
   ]
 }

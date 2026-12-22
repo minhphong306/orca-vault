@@ -12,6 +12,8 @@ commands and repositories**, and encrypted at rest.
 | An agent prints a secret while debugging (`printenv`, `echo $TOKEN`, `cat file`) | Leak guard refuses the tool call (Claude Code) and explains the safe alternative |
 | Secrets readable on disk | OS-keyring encryption; hand-off files are `0600`, short-lived and swept |
 | Another local user reads hand-off files | Per-user runtime directory, `0700`, ownership and symlink checks, `O_EXCL` creates |
+| Secrets written into Claude Code's session env files (`0664`, never cleaned) | The chat bridge writes only a command line there; values exist only in each Bash shell |
+| Another process takes over the bridge socket | `0700` directory, `0600` socket, stale-socket removal only when nothing answers |
 | Stale secret served after rotation | Cache entries are tied to the secret's version; edits invalidate them |
 | Partial writes lose a working secret | New material is written first; stale material is removed only after the index is saved |
 
@@ -19,6 +21,8 @@ commands and repositories**, and encrypted at rest.
 
 - A **malicious or prompt-injected agent**. Any secret an agent can use, it can exfiltrate. The
   leak guard is pattern-based and stops accidents, not adversaries.
+- Other processes running as your user asking the bridge socket for secrets: the bridge trusts
+  your user account, like your keyring session does. Turn off `chatBridge` if you do not need it.
 - Malware running as your user. It can read Orca's process memory, your keyring session and your
   environment.
 - Agents other than Claude Code for the leak guard: Orca only lets Claude Code's tool calls be
